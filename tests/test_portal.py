@@ -146,8 +146,11 @@ class PortalServerCase(unittest.TestCase):
         self.base_url = f"http://127.0.0.1:{self.server.server_port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+        self._orig_detect_wifi = core._detect_wifi_ipv4
+        core._detect_wifi_ipv4 = lambda: ""
 
     def tearDown(self):
+        core._detect_wifi_ipv4 = self._orig_detect_wifi
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
@@ -200,6 +203,33 @@ class PortalClientTests(PortalServerCase):
         self.assertEqual(params["wlan_ac_name"], "gdut-ac")
         self.assertEqual(params["wlan_user_ipv6"], "")
         self.assertEqual(headers.get("Referer"), url)
+
+    def test_base_portal_auto_detects_wifi_ip_and_default_ac_ip(self):
+        core._detect_wifi_ipv4 = lambda: "10.45.82.206"
+        client = core.PortalClient(self.base_url, timeout=2)
+        result = client.authenticate(self.state.valid_user, self.state.valid_pwd)
+        self.assertTrue(result.ok, result.message)
+        _, params, _ = self.state.login_requests[0]
+        self.assertEqual(params["wlan_user_ip"], "10.45.82.206")
+        self.assertEqual(params["wlan_ac_ip"], core.DEFAULT_WLAN_AC_IP)
+
+    def test_stale_wlanuserip_is_replaced_by_detected_wifi_ip(self):
+        core._detect_wifi_ipv4 = lambda: "10.45.82.206"
+        url = (self.base_url + "/a79.htm?wlanuserip=10.45.3.75"
+               "&wlanacname=&wlanacip=172.16.254.6")
+        client = core.PortalClient(url, timeout=2)
+        result = client.authenticate(self.state.valid_user, self.state.valid_pwd)
+        self.assertTrue(result.ok, result.message)
+        _, params, _ = self.state.login_requests[0]
+        self.assertEqual(params["wlan_user_ip"], "10.45.82.206")
+        self.assertEqual(params["wlan_ac_ip"], "172.16.254.6")
+
+    def test_missing_wifi_ip_reports_clear_error(self):
+        client = core.PortalClient("http://10.0.3.6", timeout=2)
+        result = client.authenticate(self.state.valid_user, self.state.valid_pwd)
+        self.assertFalse(result.ok)
+        self.assertIn("校园 Wi-Fi", result.message)
+        self.assertEqual(self.state.login_requests, [])
 
     def test_vlan_operator_confirmation_step_retries_with_r1(self):
         self.state.login_mode = "operator_confirm"

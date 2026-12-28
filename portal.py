@@ -16,6 +16,7 @@ import http.client
 import json
 import logging
 import math
+import os
 import re
 import socket
 import threading
@@ -33,6 +34,8 @@ logger = logging.getLogger("autoauth")
 
 APP_TITLE = "GDUT 自动认证"
 DEFAULT_PORTAL_URL = "http://10.0.3.6"
+# 门户登录参数缺少 wlanacip 时使用的默认 AC 地址（广东工业大学校园网）
+DEFAULT_WLAN_AC_IP = "172.16.254.6"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "portal_url": "http://10.0.3.6",
@@ -488,8 +491,138 @@ def _first_query_value(query: dict[str, list[str]], *keys: str) -> str:
     return ""
 
 
+class _IpAddrString(ctypes.Structure):
+    pass
+
+
+_IpAddrString._fields_ = [
+    ("Next", ctypes.POINTER(_IpAddrString)),
+    ("IpAddress", ctypes.c_char * 16),
+    ("IpMask", ctypes.c_char * 16),
+    ("Context", wintypes.DWORD),
+]
+
+
+class _IpAdapterInfo(ctypes.Structure):
+    pass
+
+
+_IpAdapterInfo._fields_ = [
+    ("Next", ctypes.POINTER(_IpAdapterInfo)),
+    ("ComboIndex", wintypes.DWORD),
+    ("AdapterName", ctypes.c_char * 260),
+    ("Description", ctypes.c_char * 132),
+    ("AddressLength", wintypes.UINT),
+    ("Address", ctypes.c_ubyte * 8),
+    ("Index", wintypes.DWORD),
+    ("Type", wintypes.UINT),
+    ("DhcpEnabled", wintypes.UINT),
+    ("CurrentIpAddress", ctypes.POINTER(_IpAddrString)),
+    ("IpAddressList", _IpAddrString),
+    ("GatewayList", _IpAddrString),
+    ("DhcpServer", _IpAddrString),
+    ("HaveWins", wintypes.BOOL),
+    ("PrimaryWinsServer", _IpAddrString),
+    ("SecondaryWinsServer", _IpAddrString),
+    ("LeaseObtained", wintypes.LONG),
+    ("LeaseExpires", wintypes.LONG),
+]
+
+_WIFI_TYPE_IEEE80211 = 71
+_WIFI_KEYWORDS = ("wi-fi", "wifi", "wireless", "wlan", "802.11")
+
+
+def _is_usable_ipv4(ip: str) -> bool:
+    try:
+        parts = [int(x) for x in ip.split(".")]
+    except (TypeError, ValueError):
+        return False
+    if len(parts) != 4 or any(part < 0 or part > 255 for part in parts):
+        return False
+    if parts[0] in (0, 127) or parts[0] >= 224:
+        return False
+    return not (parts[0] == 169 and parts[1] == 254)
+
+
+def _enumerate_wifi_adapters() -> list[dict[str, Any]]:
+    """枚举 Windows 无线网卡及其有效 IPv4 地址（用 GetAdaptersInfo，不依赖默认路由）。"""
+    if os.name != "nt":
+        return []
+    try:
+        iphlpapi = ctypes.WinDLL("iphlpapi")
+        get_adapters = iphlpapi.GetAdaptersInfo
+        get_adapters.argtypes = [ctypes.POINTER(_IpAdapterInfo), ctypes.POINTER(wintypes.ULONG)]
+        get_adapters.restype = wintypes.DWORD
+        size = wintypes.ULONG(0)
+        if get_adapters(None, ctypes.byref(size)) != 111 or not size.value:
+            return []
+        buffer = ctypes.create_string_buffer(size.value)
+        if get_adapters(ctypes.cast(buffer, ctypes.POINTER(_IpAdapterInfo)), ctypes.byref(size)) != 0:
+            return []
+    except Exception:
+        return []
+
+    result: list[dict[str, Any]] = []
+    node = ctypes.cast(buffer, ctypes.POINTER(_IpAdapterInfo))
+    while node:
+        adapter = node.contents
+        description = adapter.Description.decode("mbcs", errors="replace") if adapter.Description else ""
+        is_wifi = adapter.Type == _WIFI_TYPE_IEEE80211 or any(
+            keyword in description.lower() for keyword in _WIFI_KEYWORDS
+        )
+        if is_wifi:
+            ips: list[str] = []
+            addr = ctypes.pointer(adapter.IpAddressList)
+            while addr:
+                ip = addr.contents.IpAddress.decode("ascii", errors="replace")
+                if _is_usable_ipv4(ip):
+                    ips.append(ip)
+                if not addr.contents.Next:
+                    break
+                addr = addr.contents.Next
+            if ips:
+                gateways: list[str] = []
+                gw = ctypes.pointer(adapter.GatewayList)
+                while gw:
+                    text = gw.contents.IpAddress.decode("ascii", errors="replace")
+                    if text and text != "0.0.0.0":
+                        gateways.append(text)
+                    if not gw.contents.Next:
+                        break
+                    gw = gw.contents.Next
+                result.append({"description": description, "ips": ips, "gateways": gateways})
+        node = adapter.Next
+    return result
+
+
+def _detect_wifi_ipv4() -> str:
+    """读取当前已连接校园 Wi-Fi 的 IPv4（优先有网关、10.x 网段的无线网卡地址）。
+
+    不能使用默认路由探测：同时连接有线 PPP 时默认路由会走 Dr.COM，探到的会是 PPP 的 IP。
+    """
+    adapters = _enumerate_wifi_adapters()
+    if not adapters:
+        return ""
+
+    def pick(adapter: dict[str, Any]) -> str:
+        for ip in adapter["ips"]:
+            if ip.startswith("10."):
+                return str(ip)
+        return str(adapter["ips"][0])
+
+    def score(adapter: dict[str, Any]) -> tuple[int, int, str]:
+        ip = pick(adapter)
+        return (
+            0 if adapter["gateways"] else 1,
+            0 if ip.startswith("10.") else 1,
+            str(adapter["description"]),
+        )
+
+    return pick(sorted(adapters, key=score)[0])
+
+
 def _detect_local_ip(host: str) -> str:
-    """获取访问认证服务器时本机使用的 IPv4 地址（作为登录参数的回退值）。"""
+    """获取访问认证服务器时本机使用的 IPv4 地址（仅用于回环/无无线网卡时的回退）。"""
     if not host:
         return ""
     try:
@@ -528,7 +661,7 @@ class PortalClient:
 
         query = parse_qs(parsed.query, keep_blank_values=True)
         self.wlan_user_ip = _first_query_value(query, "wlanuserip", "wlan_user_ip", "ip")
-        self.wlan_ac_ip = _first_query_value(query, "wlanacip", "wlan_ac_ip", "acip")
+        self.wlan_ac_ip = _first_query_value(query, "wlanacip", "wlan_ac_ip", "acip") or DEFAULT_WLAN_AC_IP
         self.wlan_ac_name = _first_query_value(query, "wlanacname", "wlan_ac_name")
         mac = _first_query_value(query, "mac", "usermac", "wlanusermac", "wlan_user_mac", "umac")
         mac = re.sub(r"[^0-9A-Fa-f]", "", mac).lower()
@@ -613,16 +746,40 @@ class PortalClient:
             return False, msg
         return False, ""
 
+    def _resolve_wlan_user_ip(self) -> tuple[str, str]:
+        """确定登录参数 wlan_user_ip：优先当前 Wi-Fi 网卡 IPv4，其次 URL 里的 wlanuserip。"""
+        detected = _detect_wifi_ipv4()
+        if detected:
+            if self.wlan_user_ip and detected != self.wlan_user_ip:
+                logger.info(
+                    "检测到当前校园 Wi-Fi 地址 %s，自动替换认证地址中的旧 wlanuserip=%s",
+                    detected, self.wlan_user_ip,
+                )
+            return detected, ""
+        if self.wlan_user_ip:
+            return self.wlan_user_ip, ""
+        host = (self.parsed_url.hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            local = _detect_local_ip(host)
+            if local:
+                return local, ""
+        return "", "未检测到已连接校园 Wi-Fi 的有效 IPv4 地址，请先连接校园 Wi-Fi 后再试"
+
     def authenticate(self, username: str, password: str) -> AuthResult:
         """提交新版 eportal 登录并用 /drcom/chkstatus 复核。
 
         门户页面 a41.js/a40.js 中 login_method=1、is_vlan=1、account_prefix=1 时：
+        0. 自动读取当前 Wi-Fi 网卡的 IPv4 作为 wlan_user_ip（同时连接有线 PPP 时不会误用 PPP IP）；
+           wlanacip 缺省为 172.16.254.6；
         1. GET {origin}:801/eportal/portal/custom/operator?account=<账号>&r=0；
         2. GET {origin}:801/eportal/portal/login?...&login_method=1
              &user_account=,0,<账号>&user_password=<密码>&wlan_user_ip=...&wlan_ac_ip=...
              &wlan_ac_name=...&wlan_user_mac=...&terminal_type=1&lang=zh-cn&jsVersion=4.0；
         3. Dr.COM 在认证尝试时可能直接断开原连接，随后查询状态并按结果判定。
         """
+        wlan_user_ip, ip_error = self._resolve_wlan_user_ip()
+        if not wlan_user_ip:
+            return AuthResult(False, ip_error)
         operator_error = ""
         try:
             ok, operator_msg = self._vlan_operator(username)
@@ -641,7 +798,6 @@ class PortalClient:
             if not ok:
                 return AuthResult(False, operator_msg or "门户拒绝了登录请求")
 
-        wlan_user_ip = self.wlan_user_ip or _detect_local_ip(self.parsed_url.hostname or "")
         params = {
             "login_method": "1",
             "user_account": f",0,{username}",
